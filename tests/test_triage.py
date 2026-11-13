@@ -18,7 +18,7 @@ class TriageTests(unittest.TestCase):
             clip_dir.mkdir(parents=True)
             db_path = root / "clip_data.sqlite"
             records = []
-            for name in ("keep.mp4", "delete.mp4", "unmarked.mp4"):
+            for name in ("keep.mp4", "delete.mp4", "unmarked.mp4", "later.mp4"):
                 (clip_dir / name).touch()
                 data = {
                     "path": f"Clips/Game/{name}",
@@ -36,6 +36,10 @@ class TriageTests(unittest.TestCase):
             try:
                 conn.execute("CREATE TABLE records (clip_path TEXT, data TEXT)")
                 conn.executemany("INSERT INTO records VALUES (?, ?)", records)
+                conn.execute(
+                    "CREATE TABLE triage_flags (clip_key TEXT PRIMARY KEY, "
+                    "discard INTEGER NOT NULL DEFAULT 0, rated_at TEXT)"
+                )
                 conn.commit()
             finally:
                 conn.close()
@@ -44,6 +48,12 @@ class TriageTests(unittest.TestCase):
             try:
                 triage.set_keep("clips/game/keep.mp4", True)
                 triage.set_discard("clips/game/delete.mp4", True)
+                triage.set_defer("clips/game/later.mp4", True)
+                triage.set_notes(
+                    "clips/game/unmarked.mp4",
+                    "Low health but survived while getting healed.",
+                    "Replay in slow motion and zoom toward the health bar.",
+                )
 
                 visible = triage.clips("Game", "team", show_sources=False)
                 self.assertEqual([clip["key"] for clip in visible], ["clips/game/unmarked.mp4"])
@@ -53,7 +63,40 @@ class TriageTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     [clip["key"] for clip in all_clips],
-                    ["clips/game/keep.mp4", "clips/game/delete.mp4", "clips/game/unmarked.mp4"],
+                    [
+                        "clips/game/keep.mp4",
+                        "clips/game/delete.mp4",
+                        "clips/game/unmarked.mp4",
+                        "clips/game/later.mp4",
+                    ],
+                )
+                later = next(c for c in all_clips if c["key"] == "clips/game/later.mp4")
+                self.assertTrue(later["defer"])
+                noted = next(c for c in all_clips if c["key"] == "clips/game/unmarked.mp4")
+                self.assertEqual(
+                    noted["note"], "Low health but survived while getting healed."
+                )
+                self.assertEqual(
+                    noted["edit_idea"],
+                    "Replay in slow motion and zoom toward the health bar.",
+                )
+                triage.set_keep("clips/game/later.mp4", True)
+                status = triage.conn.execute(
+                    "SELECT keep, discard, defer FROM triage_flags WHERE clip_key=?",
+                    ("clips/game/later.mp4",),
+                ).fetchone()
+                self.assertEqual(tuple(status), (1, 0, 0))
+                with self.assertRaises(ValueError):
+                    triage.set_notes("clips/game/unmarked.mp4", "x" * 10_001, "")
+
+                triage.conn.close()
+                triage = Triage(db_path, medal_root)
+                restored = triage.clips(
+                    "Game", "team", show_sources=False, skip_marked=False
+                )
+                noted = next(c for c in restored if c["key"] == "clips/game/unmarked.mp4")
+                self.assertEqual(
+                    noted["note"], "Low health but survived while getting healed."
                 )
             finally:
                 triage.conn.close()

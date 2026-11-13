@@ -13,8 +13,8 @@ file, keyed by medal-sorter's clip key (casefolded relative path).
 Then open http://<pc-ip>:8765 on your phone (same LAN, no auth).
 
 Stdlib only. No file operations: discard only marks. Clips autoplay with sound
-on loop when the browser allows it. Keep and delete marks advance to the next
-clip; the queue can hide or show marked clips using its skip-marked toggle.
+on loop when the browser allows it. Keep, delete, and defer marks advance to
+the next clip; optional notes and edit ideas autosave per clip.
 """
 from __future__ import annotations
 
@@ -44,7 +44,14 @@ CREATE TABLE IF NOT EXISTS triage_flags (
     clip_key TEXT PRIMARY KEY,
     discard INTEGER NOT NULL DEFAULT 0,
     keep INTEGER NOT NULL DEFAULT 0,
+    defer INTEGER NOT NULL DEFAULT 0,
     rated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS triage_notes (
+    clip_key TEXT PRIMARY KEY,
+    note TEXT NOT NULL DEFAULT '',
+    edit_idea TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
 );
 """
 
@@ -64,11 +71,15 @@ class Triage:
         self.conn.row_factory = sqlite3.Row
         with self.lock:
             self.conn.executescript(OWN_TABLES_SQL)
-            # migrate older triage_flags tables missing the keep column
+            # Migrate triage state created by earlier versions.
             cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(triage_flags)")}
             if "keep" not in cols:
                 self.conn.execute(
                     "ALTER TABLE triage_flags ADD COLUMN keep INTEGER NOT NULL DEFAULT 0"
+                )
+            if "defer" not in cols:
+                self.conn.execute(
+                    "ALTER TABLE triage_flags ADD COLUMN defer INTEGER NOT NULL DEFAULT 0"
                 )
             self.conn.commit()
         self._refresh()
@@ -80,6 +91,10 @@ class Triage:
             flags = {
                 r["clip_key"]: dict(r)
                 for r in self.conn.execute("SELECT * FROM triage_flags")
+            }
+            notes = {
+                r["clip_key"]: dict(r)
+                for r in self.conn.execute("SELECT * FROM triage_notes")
             }
             clip_cols = {}
             for r in self.conn.execute(
@@ -129,6 +144,9 @@ class Triage:
                     "collections": clip_cols.get(key, []),
                     "discard": bool(flags.get(key, {}).get("discard")),
                     "keep": bool(flags.get(key, {}).get("keep")),
+                    "defer": bool(flags.get(key, {}).get("defer")),
+                    "note": notes.get(key, {}).get("note", ""),
+                    "edit_idea": notes.get(key, {}).get("edit_idea", ""),
                 }
             )
         with self.lock:
@@ -167,7 +185,7 @@ class Triage:
         for c in self._clips:
             if c["game"] != game or group not in c["groups"]:
                 continue
-            if skip_marked and (c["keep"] or c["discard"]):
+            if skip_marked and (c["keep"] or c["discard"] or c["defer"]):
                 continue
             if (
                 not show_sources
@@ -232,24 +250,61 @@ class Triage:
                     clip["collections"].remove(collection_id)
 
     def _set_flag(self, key: str, field: str, value: bool):
-        assert field in ("discard", "keep")
+        assert field in ("discard", "keep", "defer")
+        clear_other_flags = (
+            ", ".join(
+                f"{other}=0"
+                for other in ("discard", "keep", "defer")
+                if other != field
+            )
+            if value
+            else ""
+        )
+        updates = f"{field}=excluded.{field}, rated_at=excluded.rated_at"
+        if clear_other_flags:
+            updates += f", {clear_other_flags}"
         with self.lock:
             self.conn.execute(
                 f"INSERT INTO triage_flags (clip_key, {field}, rated_at) VALUES (?, ?, ?) "
-                f"ON CONFLICT(clip_key) DO UPDATE SET {field}=excluded.{field}, "
-                "rated_at=excluded.rated_at",
+                f"ON CONFLICT(clip_key) DO UPDATE SET {updates}",
                 (key, 1 if value else 0, utc_now()),
             )
             self.conn.commit()
             clip = self._clip(key)
             if clip is not None:
                 clip[field] = value
+                if value:
+                    for other in ("discard", "keep", "defer"):
+                        if other != field:
+                            clip[other] = False
 
     def set_discard(self, key: str, discard: bool):
         self._set_flag(key, "discard", discard)
 
     def set_keep(self, key: str, keep: bool):
         self._set_flag(key, "keep", keep)
+
+    def set_defer(self, key: str, defer: bool):
+        self._set_flag(key, "defer", defer)
+
+    def set_notes(self, key: str, note: str, edit_idea: str):
+        if not isinstance(note, str) or not isinstance(edit_idea, str):
+            raise ValueError("Notes and edit ideas must be text.")
+        if len(note) > 10_000 or len(edit_idea) > 10_000:
+            raise ValueError("Notes and edit ideas must be 10,000 characters or fewer.")
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO triage_notes (clip_key, note, edit_idea, updated_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(clip_key) DO UPDATE SET "
+                "note=excluded.note, edit_idea=excluded.edit_idea, "
+                "updated_at=excluded.updated_at",
+                (key, note.strip(), edit_idea.strip(), utc_now()),
+            )
+            self.conn.commit()
+            clip = self._clip(key)
+            if clip is not None:
+                clip["note"] = note.strip()
+                clip["edit_idea"] = edit_idea.strip()
 
 
 PAGE = """<!DOCTYPE html>
@@ -301,8 +356,20 @@ h2{margin-bottom:12px;font-size:20px}
 #discardb.on{background:#ff453a;color:#000}
 #keepb{background:#1c2b1c;color:#30d158}
 #keepb.on{background:#30d158;color:#000}
+#deferb{background:#2c2c2e;color:#fff}
+#deferb.on{background:#ffd60a;color:#000}
 #nextb{background:#0a84ff;color:#fff}
+#notes{padding:6px 10px;background:#111;color:#fff}
+#notes summary{cursor:pointer;font-size:14px;font-weight:600;padding:4px 0}
+#notes-status{float:right;color:#999;font-size:12px;font-weight:400}
+#note-fields{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:6px 0}
+#note-fields label{display:block;color:#aaa;font-size:12px}
+#note-fields textarea{display:block;width:100%;min-height:58px;margin-top:3px;padding:7px;
+  border:1px solid #444;border-radius:8px;background:#1c1c1e;color:#fff;font:14px system-ui,sans-serif;
+  resize:vertical}
 #empty{padding:40px 20px;text-align:center;color:#888}
+@media(max-width:520px){#actions{gap:4px}.abtn{padding:9px 4px;font-size:12px}
+  #note-fields{grid-template-columns:1fr}}
 </style></head><body>
 <div id="app">
   <div id="games" class="screen active"><h2>Games</h2><div id="gamelist"></div></div>
@@ -314,11 +381,23 @@ h2{margin-bottom:12px;font-size:20px}
       <button id="togsources" title="show raw sources with edits">src</button>
       <div id="info"></div></div>
     <div id="cols"></div>
-    <div id="actions">
-      <button class="abtn" id="prevb">&#8592;</button>
-      <button class="abtn" id="discardb" title="Mark for deletion; no files are deleted">Delete</button>
-      <button class="abtn" id="keepb">Keep</button>
-      <button class="abtn" id="nextb">&#8594;</button>
+      <details id="notes">
+        <summary>Notes &amp; edit idea <span id="notes-status">Optional</span></summary>
+        <div id="note-fields">
+          <label>What happened / why keep it
+            <textarea id="clipnote" maxlength="10000" placeholder="Optional; plain notes are fine"></textarea>
+          </label>
+          <label>Possible edit idea
+            <textarea id="editidea" maxlength="10000" placeholder="For example: replay slowly and zoom toward the health bar"></textarea>
+          </label>
+        </div>
+      </details>
+      <div id="actions">
+        <button class="abtn" id="prevb">&#8592;</button>
+        <button class="abtn" id="discardb" title="Mark for deletion; no files are deleted">Delete</button>
+        <button class="abtn" id="keepb">Keep</button>
+        <button class="abtn" id="deferb">Later</button>
+        <button class="abtn" id="nextb">&#8594;</button>
     </div>
   </div>
   <div id="toast"></div>
@@ -326,6 +405,7 @@ h2{margin-bottom:12px;font-size:20px}
 <script>
 const $=id=>document.getElementById(id);
 let game=null,group=null,clips=[],idx=0,collections=[],showSources=false,skipMarked=true;
+let notesTimer=null,notesSavePromise=null;
 async function api(p,o,retried){let r;
   try{r=await fetch(p,o);}catch(e){
     if(!retried){await new Promise(r=>setTimeout(r,600));return api(p,o,true);}
@@ -354,9 +434,45 @@ function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;',
 let toastT=null;
 function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');
   clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('show'),1400);}
+async function saveNotes(){
+  clearTimeout(notesTimer);
+  const c=clips[idx];if(!c)return;
+  const key=c.key;
+  if(notesSavePromise)await notesSavePromise;
+  if(clips[idx]?.key!==key)return;
+  const note=$('clipnote').value.trim(),editIdea=$('editidea').value.trim();
+  if(note===c.note&&editIdea===c.edit_idea)return;
+  $('notes-status').textContent='Saving…';
+  const request=api('/api/notes',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({key,note,edit_idea:editIdea})});
+  notesSavePromise=request;
+  try{
+    await request;
+    const saved=clips.find(x=>x.key===key);
+    if(saved){saved.note=note.trim();saved.edit_idea=editIdea.trim();}
+    if(clips[idx]?.key===key)$('notes-status').textContent='Saved';
+  }catch(e){
+    if(clips[idx]?.key===key)$('notes-status').textContent='Save failed';
+    throw e;
+  }finally{
+    if(notesSavePromise===request)notesSavePromise=null;
+  }
+  if(clips[idx]?.key===key&&($('clipnote').value.trim()!==note||$('editidea').value.trim()!==editIdea))
+    return saveNotes();
+}
+function scheduleNotesSave(){
+  $('notes-status').textContent='Not saved yet';
+  clearTimeout(notesTimer);
+  notesTimer=setTimeout(()=>saveNotes().catch(e=>toast('Notes not saved: '+e.message)),700);
+}
+function renderNotes(c){
+  $('clipnote').value=c?c.note:'';
+  $('editidea').value=c?c.edit_idea:'';
+  $('notes-status').textContent=c&&(c.note||c.edit_idea)?'Saved':'Optional';
+}
 function render(){const c=clips[idx];const v=$('vid');
   if(!c){$('info').innerHTML='<div id="empty">No clips in this view.</div>';v.removeAttribute('src');v.load();
-    renderCols(null);return;}
+    renderCols(null);renderNotes(null);return;}
   v.src='/video?key='+encodeURIComponent(c.key);
   v.play().catch(()=>toast('Autoplay with sound was blocked; tap play to start.'));
   const fr=c.friends.map(f=>esc(f.name)).join(', ')||'no friends detected';
@@ -367,6 +483,9 @@ function render(){const c=clips[idx];const v=$('vid');
   $('discardb').textContent=c.discard?'Marked delete':'Delete';
   $('keepb').classList.toggle('on',!!c.keep);
   $('keepb').textContent=c.keep?'Kept \u2713':'Keep';
+  $('deferb').classList.toggle('on',!!c.defer);
+  $('deferb').textContent=c.defer?'Later \u2713':'Later';
+  renderNotes(c);
   renderCols(c);}
 function renderCols(c){$('cols').innerHTML=collections.map(x=>{
     const on=c&&c.collections.includes(x.id);
@@ -386,32 +505,50 @@ function renderCols(c){$('cols').innerHTML=collections.map(x=>{
     try{collections=await api('/api/collections',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({name:n})});renderCols(clips[idx]);}
     catch(e){alert(e.message);}};}
-function step(d){if(!clips.length)return;idx=(idx+d+clips.length)%clips.length;render();}
+async function step(d){if(!clips.length)return;
+  try{await saveNotes();}catch(e){toast('Notes not saved: '+e.message);return;}
+  idx=(idx+d+clips.length)%clips.length;render();}
 function advanceAfterMark(c){
-  if(skipMarked&&(c.keep||c.discard)){
+  if(skipMarked&&(c.keep||c.discard||c.defer)){
     clips.splice(idx,1);
     if(idx>=clips.length)idx=0;
     render();
   }else step(1);
 }
 $('nextb').onclick=()=>step(1);$('prevb').onclick=()=>step(-1);
+$('clipnote').oninput=scheduleNotesSave;$('editidea').oninput=scheduleNotesSave;
 $('discardb').onclick=async()=>{const c=clips[idx];if(!c)return;const v=!c.discard;
   try{
+    await saveNotes();
     await api('/api/discard',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({key:c.key,discard:v})});
-    c.discard=v;toast(v?'Marked for deletion':'Delete mark cleared');advanceAfterMark(c);
+    c.discard=v;if(v){c.keep=false;c.defer=false;}
+    toast(v?'Marked for deletion':'Delete mark cleared');advanceAfterMark(c);
   }catch(e){toast('Error: '+e.message);}};
 $('keepb').onclick=async()=>{const c=clips[idx];if(!c)return;const v=!c.keep;
   try{
+    await saveNotes();
     await api('/api/keep',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({key:c.key,keep:v})});
-    c.keep=v;
+    c.keep=v;if(v){c.discard=false;c.defer=false;}
     toast(v?'Kept':'Keep mark cleared');advanceAfterMark(c);
   }catch(e){toast('Error: '+e.message);}};
-$('skipmarked').onchange=()=>{const key=clips[idx]?.key;skipMarked=$('skipmarked').checked;loadClips(key);};
-$('togsources').onclick=()=>{showSources=!showSources;$('togsources').style.background=showSources?'#0a84ff':'';
-  idx=0;loadClips();};
+$('deferb').onclick=async()=>{const c=clips[idx];if(!c)return;const v=!c.defer;
+  try{
+    await saveNotes();
+    await api('/api/defer',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({key:c.key,defer:v})});
+    c.defer=v;if(v){c.keep=false;c.discard=false;}
+    toast(v?'Deferred for later':'Defer mark cleared');advanceAfterMark(c);
+  }catch(e){toast('Error: '+e.message);}};
+$('skipmarked').onchange=async()=>{const key=clips[idx]?.key;
+  try{await saveNotes();skipMarked=$('skipmarked').checked;await loadClips(key);}
+  catch(e){$('skipmarked').checked=skipMarked;toast('Notes not saved: '+e.message);}};
+$('togsources').onclick=async()=>{try{await saveNotes();showSources=!showSources;
+  $('togsources').style.background=showSources?'#0a84ff':'';idx=0;await loadClips();}
+  catch(e){toast('Notes not saved: '+e.message);}};
 document.addEventListener('keydown',e=>{if(!$('viewer').classList.contains('active'))return;
+  if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement)return;
   if(e.key==='ArrowRight')step(1);else if(e.key==='ArrowLeft')step(-1);});
 loadGames();
 </script></body></html>
@@ -486,6 +623,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True})
             elif parsed.path == "/api/keep":
                 self.triage.set_keep(data["key"], bool(data["keep"]))
+                self._json({"ok": True})
+            elif parsed.path == "/api/defer":
+                self.triage.set_defer(data["key"], bool(data["defer"]))
+                self._json({"ok": True})
+            elif parsed.path == "/api/notes":
+                self.triage.set_notes(data["key"], data["note"], data["edit_idea"])
                 self._json({"ok": True})
             else:
                 self._err(404, "not found")

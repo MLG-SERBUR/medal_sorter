@@ -118,7 +118,8 @@ This pass does not classify clips, trim them, inspect audio, alter Medal metadat
 
 A phone-friendly quick-review interface lives in `triage/`. It reads
 `clip_data.sqlite` read-only and stores its own state (collections, discard
-flags) in separate `triage_*` tables, never touching medal-sorter's tables.
+and defer marks, and optional notes/edit ideas) in separate `triage_*` tables,
+never touching medal-sorter's tables.
 
 ```powershell
 cd E:\GitHub\medal_sorter
@@ -131,8 +132,10 @@ Pass `--medal-root <path>` only if your Medal folder is elsewhere.
 Then open [http://localhost:8765](http://localhost:8765) on this PC. On your phone,
 use the PC's LAN address (same LAN, no auth). Pick a
 game, then a friend group, and review clips one at a time chronologically —
-file them into your own collections or mark Keep/Delete. Both mark actions
-advance to the next clip. The default-on "Skip marked" checkbox hides marked
-clips; turn it off to revisit or undo a mark. Delete is mark-only; no files are
-moved or deleted. When a clip has a linked edit, the edit is shown and the raw
-source stays hidden unless toggled. Stdlib only, one file, landscape supported.
+file them into your own collections or mark Keep, Delete, or Later. Each mark
+advances to the next clip. The default-on "Skip marked" checkbox hides marked
+clips; turn it off to revisit or change a mark. You can optionally add a note
+about what happened and a separate edit idea; both fields autosave. Delete is
+mark-only; no files are moved or deleted. When a clip has a linked edit, the
+edit is shown and the raw source stays hidden unless toggled. Stdlib only, one
+file, landscape supported.
