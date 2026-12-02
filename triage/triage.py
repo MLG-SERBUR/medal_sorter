@@ -53,7 +53,31 @@ CREATE TABLE IF NOT EXISTS triage_notes (
     edit_idea TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ai_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    clip_key TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    confidence REAL,
+    category TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    explanation TEXT NOT NULL DEFAULT '',
+    moment_start_s REAL,
+    moment_end_s REAL,
+    edit_idea TEXT NOT NULL DEFAULT '',
+    size_bytes INTEGER,
+    mtime_ns INTEGER,
+    raw_json TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_reviews_clip ON ai_reviews(clip_key, id);
 """
+
+# Owns the ai_reviews schema too; ai_review.py imports this, it does not
+# duplicate the table definition.
+AI_REVIEWS_SQL = OWN_TABLES_SQL
 
 
 def utc_now() -> str:
@@ -95,6 +119,13 @@ class Triage:
             notes = {
                 r["clip_key"]: dict(r)
                 for r in self.conn.execute("SELECT * FROM triage_notes")
+            }
+            ai_reviews = {
+                r["clip_key"]: dict(r)
+                for r in self.conn.execute(
+                    "SELECT * FROM ai_reviews WHERE id IN "
+                    "(SELECT MAX(id) FROM ai_reviews GROUP BY clip_key)"
+                )
             }
             clip_cols = {}
             for r in self.conn.execute(
@@ -147,8 +178,32 @@ class Triage:
                     "defer": bool(flags.get(key, {}).get("defer")),
                     "note": notes.get(key, {}).get("note", ""),
                     "edit_idea": notes.get(key, {}).get("edit_idea", ""),
+                    "ai": ai_reviews.get(key),
                 }
             )
+            clip = clips[-1]
+            if clip["ai"] is not None:
+                # A review for an older copy of the file (replaced or
+                # re-recorded under the same name) must not pose as current.
+                clip["ai"]["stale"] = (
+                    clip["ai"].get("size_bytes") != clip["size"]
+                    or clip["ai"].get("mtime_ns") != clip["mtime"]
+                )
+                human = (
+                    "keep" if clip["keep"]
+                    else "delete" if clip["discard"]
+                    else "defer" if clip["defer"]
+                    else None
+                )
+                verdict = clip["ai"].get("verdict")
+                clip["ai_agreement"] = (
+                    "pending"
+                    if human in (None, "defer") or verdict == "unsure"
+                    else "agree" if verdict == human
+                    else "disagree"
+                )
+            else:
+                clip["ai_agreement"] = None
         with self.lock:
             self._clips = clips
             self._collections = collections
@@ -359,6 +414,14 @@ h2{margin-bottom:12px;font-size:20px}
 #deferb{background:#2c2c2e;color:#fff}
 #deferb.on{background:#ffd60a;color:#000}
 #nextb{background:#0a84ff;color:#fff}
+#aireview{padding:6px 10px;background:#111;color:#fff;border-top:1px solid #222}
+#aireview summary{cursor:pointer;font-size:14px;font-weight:600;padding:4px 0}
+#aireview .ai-verdict{font-weight:700}
+#aireview .ai-keep{color:#30d158}
+#aireview .ai-delete{color:#ff453a}
+#aireview .ai-unsure{color:#ffd60a}
+#aireview p{font-size:13px;color:#ccc;margin:4px 0}
+#aireview .ai-meta{color:#999;font-size:12px}
 #notes{padding:6px 10px;background:#111;color:#fff}
 #notes summary{cursor:pointer;font-size:14px;font-weight:600;padding:4px 0}
 #notes-status{float:right;color:#999;font-size:12px;font-weight:400}
@@ -391,6 +454,10 @@ h2{margin-bottom:12px;font-size:20px}
             <textarea id="editidea" maxlength="10000" placeholder="For example: replay slowly and zoom toward the health bar"></textarea>
           </label>
         </div>
+      </details>
+      <details id="aireview">
+        <summary>AI review <span id="ai-status"></span></summary>
+        <div id="ai-body"></div>
       </details>
       <div id="actions">
         <button class="abtn" id="prevb">&#8592;</button>
@@ -470,9 +537,27 @@ function renderNotes(c){
   $('editidea').value=c?c.edit_idea:'';
   $('notes-status').textContent=c&&(c.note||c.edit_idea)?'Saved':'Optional';
 }
+function renderAi(c){
+  const body=$('ai-body'),status=$('ai-status');
+  if(!c||!c.ai){status.textContent='— not reviewed yet';
+    body.innerHTML='<p>No AI review yet. Run triage/ai_review.py, then restart triage.py.</p>';return;}
+  const a=c.ai;
+  const agreeText=c.ai_agreement==='agree'?'Agrees with your mark'
+    :c.ai_agreement==='disagree'?'Disagrees with your mark'
+    :'You have not marked this clip yet';
+  const moment=(a.moment_start_s!=null&&a.moment_end_s!=null)
+    ?`Moment: ${a.moment_start_s.toFixed(1)}s – ${a.moment_end_s.toFixed(1)}s`:'';
+  status.innerHTML=`— <span class="ai-verdict ai-${a.verdict}">${esc(a.verdict.toUpperCase())}</span>`;
+  body.innerHTML=`<p><span class="ai-verdict ai-${a.verdict}">${esc(a.verdict.toUpperCase())}</span> `+
+    `${a.confidence!=null?Math.round(a.confidence*100)+'% confident &middot; ':''}${esc(a.category||'')}</p>`+
+    `<p>${esc(a.description||'')}</p><p>${esc(a.explanation||'')}</p>`+
+    (moment?`<p>${esc(moment)}</p>`:'')+
+    (a.edit_idea?`<p>Edit idea: ${esc(a.edit_idea)}</p>`:'')+
+    `<p class="ai-meta">${esc(agreeText)}${a.stale?' &middot; outdated, clip changed since review':''} &middot; ${esc(a.provider||'')} ${esc(a.model||'')} &middot; ${esc((a.created_at||'').slice(0,10))}</p>`;
+}
 function render(){const c=clips[idx];const v=$('vid');
   if(!c){$('info').innerHTML='<div id="empty">No clips in this view.</div>';v.removeAttribute('src');v.load();
-    renderCols(null);renderNotes(null);return;}
+    renderCols(null);renderNotes(null);renderAi(null);return;}
   v.src='/video?key='+encodeURIComponent(c.key);
   v.play().catch(()=>toast('Autoplay with sound was blocked; tap play to start.'));
   const fr=c.friends.map(f=>esc(f.name)).join(', ')||'no friends detected';
@@ -486,6 +571,7 @@ function render(){const c=clips[idx];const v=$('vid');
   $('deferb').classList.toggle('on',!!c.defer);
   $('deferb').textContent=c.defer?'Later \u2713':'Later';
   renderNotes(c);
+  renderAi(c);
   renderCols(c);}
 function renderCols(c){$('cols').innerHTML=collections.map(x=>{
     const on=c&&c.collections.includes(x.id);

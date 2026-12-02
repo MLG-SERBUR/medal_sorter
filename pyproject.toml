@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "easyocr>=1.7.2",
+    "google-genai>=1.0",
     "numpy>=1.26",
     "opencv-python-headless>=4.10.0.84",
     "PyYAML>=6.0",
