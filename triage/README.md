@@ -31,10 +31,10 @@ works too.
 4. The default-on "Skip marked" checkbox hides Keep, Delete, and Later clips;
    turn it off to revisit or change a mark, then turn it back on to skip them.
    The arrow buttons move through clips without marking them.
-5. Optionally open "Notes & edit idea" to jot down what happened and how you
-   might want to edit it. Both fields autosave; neither is required to keep,
-   defer, or discard a clip. Notes are plain text so they can be reviewed or
-   categorized later.
+5. Use the always-visible "Notes & edit idea" fields to jot down what happened
+   and how you might want to edit it. Both fields autosave; neither is required
+   to keep, defer, or discard a clip. Notes are plain text so they can be
+   reviewed or categorized later.
 6. File a clip into any of your own collections (toggle buttons, tap again to
    remove) whenever you want; collections are independent of the review mark
    and optional notes.

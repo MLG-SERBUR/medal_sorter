@@ -423,7 +423,7 @@ h2{margin-bottom:12px;font-size:20px}
 #aireview p{font-size:13px;color:#ccc;margin:4px 0}
 #aireview .ai-meta{color:#999;font-size:12px}
 #notes{padding:6px 10px;background:#111;color:#fff}
-#notes summary{cursor:pointer;font-size:14px;font-weight:600;padding:4px 0}
+#notes-heading{font-size:14px;font-weight:600;padding:4px 0}
 #notes-status{float:right;color:#999;font-size:12px;font-weight:400}
 #note-fields{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:6px 0}
 #note-fields label{display:block;color:#aaa;font-size:12px}
@@ -444,8 +444,8 @@ h2{margin-bottom:12px;font-size:20px}
       <button id="togsources" title="show raw sources with edits">src</button>
       <div id="info"></div></div>
     <div id="cols"></div>
-      <details id="notes">
-        <summary>Notes &amp; edit idea <span id="notes-status">Optional</span></summary>
+      <div id="notes">
+        <div id="notes-heading">Notes &amp; edit idea <span id="notes-status">Optional</span></div>
         <div id="note-fields">
           <label>What happened / why keep it
             <textarea id="clipnote" maxlength="10000" placeholder="Optional; plain notes are fine"></textarea>
@@ -454,7 +454,7 @@ h2{margin-bottom:12px;font-size:20px}
             <textarea id="editidea" maxlength="10000" placeholder="For example: replay slowly and zoom toward the health bar"></textarea>
           </label>
         </div>
-      </details>
+      </div>
       <details id="aireview">
         <summary>AI review <span id="ai-status"></span></summary>
         <div id="ai-body"></div>
